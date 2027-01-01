@@ -1,0 +1,204 @@
+name: Build signed APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # فشل مبكر: لا تُنتج نسخة غير موقعة
+      - name: Check signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=0
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret: $name"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      # يختار أحدث ملف ZIP مرفوع مهما كان اسمه
+      - name: Locate project
+        run: |
+          ZIP=$(for f in *.zip; do [ -f "$f" ] && echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -n 1 | cut -d' ' -f2-)
+          DIR=.
+          if [ -n "$ZIP" ]; then
+            echo "Using: $ZIP"
+            unzip -oq "$ZIP" -d unzipped
+            DIR=unzipped
+          fi
+          if [ ! -f "$DIR/app/build.gradle.kts" ]; then
+            echo "::error::Project not found in the repository root or in the newest ZIP."
+            ls -la
+            exit 1
+          fi
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+
+      # التطبيق يقرأ config.json من جذر المستودع، وليس من داخل ملف ZIP
+      - name: Validate config.json
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          if [ ! -f config.json ]; then
+            echo "::error::config.json must be in the repository root."
+            exit 1
+          fi
+          if ! jq -e '
+              (.is_active | type == "boolean") and
+              (.maintenance_message | type == "string") and
+              (.latest_version | type == "number") and
+              (.force_update | type == "boolean") and
+              (.changelog | type == "string") and
+              ([.update_url, .rating_url, .developer_store_url]
+                | all(type == "string" and startswith("https://")))
+            ' config.json > /dev/null; then
+            echo "::error file=config.json::Invalid JSON, a missing field, a wrong type, or a non-https URL."
+            exit 1
+          fi
+          if [ "$PRIVATE_REPO" = "true" ]; then
+            echo "::warning::The repository is private, so the app cannot download config.json."
+          fi
+          CODE=$(grep -oE 'versionCode = [0-9]+' "$DIR/app/build.gradle.kts" | grep -oE '[0-9]+')
+          NAME=$(grep -oE 'versionName = "[^"]+"' "$DIR/app/build.gradle.kts" | cut -d'"' -f2)
+          if jq -e --argjson code "$CODE" '.force_update and .latest_version > $code' config.json > /dev/null; then
+            echo "::warning file=config.json::force_update will lock this build (versionCode $CODE)."
+          fi
+          echo "VERSION_NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.DIR }}/rust
+
+      - name: Install NDK and cargo-ndk
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          cargo ndk --version >/dev/null 2>&1 || cargo install cargo-ndk --version 3.5.4 --locked
+
+      # الاختبارات تعمل قبل فك المفتاح ودون أي أسرار
+      - name: Unit tests
+        working-directory: ${{ env.DIR }}
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Lint (report only)
+        working-directory: ${{ env.DIR }}
+        continue-on-error: true
+        run: gradle lintDebug --stacktrace
+
+      - name: Restore and check keystore
+        working-directory: ${{ env.DIR }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > app/release.jks
+          # يتحقق من كلمة سر المخزن واسم المفتاح وكلمة سره
+          if ! keytool -certreq -keystore app/release.jks -alias "$KEY_ALIAS" \
+              -storepass:env KEYSTORE_PASSWORD -keypass:env KEY_PASSWORD > /dev/null; then
+            echo "::error::Keystore, alias or password is wrong. The keytool message is above."
+            exit 1
+          fi
+
+      - name: Build signed release APK
+        working-directory: ${{ env.DIR }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
+
+      - name: Remove keystore
+        if: always()
+        run: find . -name release.jks -delete
+
+      - name: Verify APK signature
+        run: |
+          APK="$DIR/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Signed APK not found."
+            ls -R "$DIR/app/build/outputs" || true
+            exit 1
+          fi
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)/apksigner"
+          mkdir -p dist
+          OUT="dist/TurboDownloadManager-$VERSION_NAME.apk"
+          cp "$APK" "$OUT"
+          "$APKSIGNER" verify --verbose --print-certs "$OUT" | tee dist/signature.txt
+          (cd dist && sha256sum ./*.apk > SHA256SUMS.txt)
+          {
+            echo "### Signed APK $VERSION_NAME"
+            echo '```'
+            grep -i 'certificate SHA-256' dist/signature.txt
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-apk
+          path: dist/
+          if-no-files-found: error
+
+  # ينشر النسخة الموقعة في صفحة Releases، من الفرع الرئيسي فقط
+  release:
+    needs: build
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-apk
+          path: dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          APK=$(ls dist/*.apk)
+          VERSION=$(basename "$APK" .apk)
+          VERSION=${VERSION#TurboDownloadManager-}
+          TAG="v$VERSION-$GITHUB_RUN_NUMBER"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$APK" dist/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "Turbo Download Manager Pro $VERSION" --generate-notes
+          fi
