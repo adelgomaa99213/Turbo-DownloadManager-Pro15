@@ -1,0 +1,10 @@
+{
+  "is_active": true,
+  "maintenance_message": "",
+  "latest_version": 1,
+  "force_update": false,
+  "update_url": "https://al-firdaws-rust.vercel.app",
+  "changelog": "",
+  "rating_url": "https://al-firdaws-rust.vercel.app",
+  "developer_store_url": "https://al-firdaws-rust.vercel.app"
+}
